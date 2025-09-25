@@ -8,7 +8,9 @@
 '''
 
 from utils.config  import get_config
-from solver.testsolver import Testsolver
+#from solver.testsolver_full import Testsolver
+#from solver.testsolver import Testsolver
+from solver.testsolver_featuremap import Testsolver
 # from solver.midntestsolver import Testsolver
 # from solver.inntestsolver import Testsolver
 if __name__ == '__main__':

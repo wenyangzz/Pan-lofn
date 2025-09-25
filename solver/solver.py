@@ -48,8 +48,9 @@ class Solver(BaseSolver):
 
         self.optimizer = maek_optimizer(self.cfg['schedule']['optimizer'], cfg, self.model.parameters())
         self.loss = make_loss(self.cfg['schedule']['loss'])
+        #self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(self.optimizer,500,5e-8)
         #self.vggloss = make_loss('VGG54')
-
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(self.optimizer,200,1,5e-8)
         self.log_name = self.cfg['algorithm'] + '_' + str(self.cfg['data']['upsacle']) + '_' + str(self.now_time) + "_" + str(self.cfg['stage']) + 'stage' # str(self.timestamp)
         # save log
         self.writer = SummaryWriter('./log/' + str(self.log_name))
@@ -97,7 +98,8 @@ class Solver(BaseSolver):
                         self.cfg['schedule']['gclip']
                     )
                 self.optimizer.step()
-                
+            torch.cuda.empty_cache() 
+            self.scheduler.step()    
             self.records['Loss'].append(epoch_loss / len(self.train_loader))
             self.writer.add_image('image1', ms_image[0], self.epoch)
             self.writer.add_image('image2', y[0], self.epoch)
@@ -132,6 +134,7 @@ class Solver(BaseSolver):
                         pan = (pan_image[c, ...].cpu().numpy().transpose((1, 2, 0))) * 255
                         l_ms = (lms_image[c, ...].cpu().numpy().transpose((1, 2, 0))) * 255
                         f_img = (fake_img[c, ...].cpu().numpy().transpose((1, 2, 0))) * 255
+                        
                     else:          
                         predict_y = (y[c, ...].cpu().numpy().transpose((1, 2, 0)) + 1) * 127.5
                         ground_truth = (ms_image[c, ...].cpu().numpy().transpose((1, 2, 0)) + 1) * 127.5
@@ -178,13 +181,13 @@ class Solver(BaseSolver):
             self.writer.add_scalar('QNR_epoch', self.records['QNR'][-1], self.epoch)
             self.writer.add_scalar('D_s_epoch', self.records['D_s'][-1], self.epoch)
             self.writer.add_scalar('D_lamda_epoch', self.records['D_lamda'][-1], self.epoch)
-    
-
+           
     def test(self):
         print("test phase")
         save_config(self.log_name, "test phase")
         self.model.eval()
         avg_time = []
+        t0 = time.time()
         for batch in self.data_loader:
             ms_image, lms_image, pan_image, bms_image, name = Variable(batch[0]), Variable(batch[1]), Variable(batch[2]), Variable(batch[3]), (batch[4])
             if self.cuda:
@@ -193,10 +196,10 @@ class Solver(BaseSolver):
                 pan_image = pan_image.cuda(self.gpu_ids[0])
                 bms_image = bms_image.cuda(self.gpu_ids[0])
 
-            t0 = time.time()
+            #t0 = time.time()
             with torch.no_grad():
                 prediction = self.model(bms_image, pan_image)
-            t1 = time.time()
+            #t1 = time.time()
 
             if self.cfg['data']['normalize']:
                 ms_image = (ms_image+1) /2
@@ -205,14 +208,15 @@ class Solver(BaseSolver):
                 bms_image = (bms_image+1) /2
 
             # print("===> Processing: %s || Timer: %.4f sec." % (name[0], (t1 - t0)))
-            avg_time.append(t1 - t0)
+            #avg_time.append(t1 - t0)
             self.save_img(bms_image.cpu().data, name[0][0:-4]+'_bic.tif', mode='CMYK')
             self.save_img(ms_image.cpu().data, name[0][0:-4]+'_gt.tif', mode='CMYK')
             self.save_img(prediction.cpu().data, name[0][0:-4]+'.tif', mode='CMYK')
-        print("===> AVG Timer: %.4f sec." % (np.mean(avg_time)))
+        #print("===> AVG Timer: %.4f sec." % (np.mean(avg_time)))
         save_config(self.log_name, "===> AVG Timer: %.4f sec." % (np.mean(avg_time)))
         # print(name)
-        ref_results,no_ref_results = cal_performance(os.path.join(self.cfg['test']['data_dir'], "ms"), os.path.join(self.cfg['test']['data_dir'], "pan"), os.path.join(self.cfg['test']['save_dir'], self.cfg['test']['type']+ "_" + str(self.cfg['stage']) + 'stage', str(self.now_time)), self.log_name)
+        # ref_results,no_ref_results = cal_performance(os.path.join(self.cfg['test']['data_dir'], "ms"), os.path.join(self.cfg['test']['data_dir'], "pan"), os.path.join(self.cfg['test']['save_dir'], self.cfg['test']['type']+ "_" + str(self.cfg['stage']) + 'stage', str(self.now_time)), self.log_name)
+        
         if float(self.best_ref_results['deep   '][0]) < float(ref_results['deep   '][0]):
             self.best_ref_results = ref_results
             self.best_no_ref_results = no_ref_results
@@ -223,6 +227,8 @@ class Solver(BaseSolver):
             if not os.path.exists(self.cfg['checkpoint'] + '/' + str(self.log_name)):
                 os.mkdir(self.cfg['checkpoint'] + '/' + str(self.log_name))
             torch.save(self.ckp, os.path.join(self.cfg['checkpoint'] + '/' + str(self.log_name), 'Best_best.pth'))
+        t1 = time.time()
+        
     
     def save_img(self, img, img_name, mode):
         save_img = img.squeeze().clamp(0, 1).numpy().transpose(1,2,0)
@@ -309,13 +315,22 @@ class Solver(BaseSolver):
         if self.cfg['pretrain']['pretrained']:
             self.check_pretrained()
         
-        
         try:
             while self.epoch <= self.nEpochs:
+               
                 self.train()
-                self.eval()
+
+                # self.eval()
                 # self.save_checkpoint()
-                self.save_checkpoint()
+                
+                if self.epoch < 160:
+                    if self.epoch % 5 == 0:
+                        self.eval()
+                        self.save_checkpoint()
+                else:
+                    self.eval()
+                    self.save_checkpoint()
+
                 #print('best_ref_results', self.best_ref_results['deep   '])
                 # if self.epoch > 100 and self.epoch%10 ==0: 
                 #     self.test()

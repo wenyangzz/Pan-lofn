@@ -4,15 +4,16 @@
 
 name: pan_lofn
 algorithm: pan_lofn
-nEpochs: 2000
+nEpochs: 200 #500
 gpu_mode: True
 save_best: True
 gpus: [0]
-threads: 8
+threads: 4
 stage: 8
 
-enc_blk_nums: [4]
-num_blocks: 3
+enc_blk_nums: [4] #dct-lofn block
+num_blocks: 3 #Mamba block 3 6
+
 
 in_channels: 5
 middle_channels: 8
@@ -26,7 +27,7 @@ seed: 1234
 # data_dir_eval: /gdata2/yanggang/datasets/yaogan/WV2_data/test128
 checkpoint: pan-sharpening/checkpoint
 #data_dir_train: /root/yaogan/WV2_data/train128
-data_dir_train: /root/yaogan/WV2_data/test128
+data_dir_train: /root/yaogan/WV2_data/train128
 data_dir_eval: /root/yaogan/WV2_data/test128
 
 source_ms: ms
@@ -34,24 +35,28 @@ source_pan: pan
 
 # pretrain:
 #   pretrained: Ture
-#   pre_sr: pan_lofn_4_07-14-05-20_8stage/Best_best.pth
-#   pre_folder: /gdata2/yanggang/yg_code/IF_pan_lofn/checkpoint_gppnn_WV2
+#   pre_sr:  pan_lofn_4_08-14-22-49_8stage/bestPSNR.pth
+#   pre_folder: pan-sharpening/checkpoint
 pretrain:
   pretrained: False
   pre_sr: ~
-  pre_folder: ~
+  pre_folder: ~ 
 
 
 test:
   algorithm: pan_lofn
   type: test #[test, eval]
-  # data_dir: /gdata2/yanggang/datasets/yaogan/WV2_data/test128
+  #data_dir: /gdata2/yanggang/datasets/yaogan/WV2_data/test128
   data_dir: /root/yaogan/WV2_data/test128
+  #data_dir: /root/yaogan/GF2_data/test128
+  #data_dir: /root/yaogan/fullGF2_data/test128 
+  #data_dir: /root/yaogan/fullWV3 
+  #data_dir: /root/yaogan/fullWV2_dataset/test128 
   source_ms: ms
-  source_pan: pan
+  source_pan: pan #pan wv2_full_pan
   # model: pan_lofn_4_07-05-23-30_8stage/Best_best.pth
-  model: pan_lofn_4_07-23-09-41_8stage/latest.pth
-  #save_dir: /gdata2/yanggang/yg_code/IF_pan_lofn/results/gppnn_WV2
+  model: pan_lofn_4_09-15-11-49_8stage/bestPSNR.pth
+  #save_dir: /gdata2/yanggang/yg_code/IF_pan_lofn/results/gppnn_WV2pan_lofn_4_09-05-11-18_8stage
   save_dir: pan-sharpening/result/pan_lofn/
 
 data:
@@ -64,8 +69,8 @@ data:
   normalize : False
 
 schedule:
-  lr: 5e-5
-  decay: 20
+  lr: 5e-4
+  decay: 500
   gamma: 0.5
   optimizer: ADAM #[ADAM, SGD, RMSprop]
   momentum: 0.9 #SGD momentum
@@ -74,7 +79,7 @@ schedule:
   epsilon: 1e-8 #ADAM epsilon
   alpha: 0.9 #RMSprop alpha
   weight_dency: 0
-  gclip: 0.04
+  gclip: 4 #4 0.04
   loss: L1 #[MSE, L1]
   use_YCbCr: False
 

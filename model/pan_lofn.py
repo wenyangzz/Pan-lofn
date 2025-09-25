@@ -15,7 +15,63 @@ from typing import Optional, Callable
 
 from timm.models.layers import DropPath, to_2tuple, trunc_normal_
 from mamba_ssm.ops.selective_scan_interface import selective_scan_fn, selective_scan_ref
+from mamba_ssm.modules.mamba_simple import Mamba
 
+class BiasFree_LayerNorm(nn.Module):
+    def __init__(self, normalized_shape):
+        super(BiasFree_LayerNorm, self).__init__()
+        if isinstance(normalized_shape, numbers.Integral):
+            normalized_shape = (normalized_shape,)
+        normalized_shape = torch.Size(normalized_shape)
+
+        assert len(normalized_shape) == 1
+
+        self.weight = nn.Parameter(torch.ones(normalized_shape))
+        self.normalized_shape = normalized_shape
+
+    def forward(self, x):
+        sigma = x.var(-1, keepdim=True, unbiased=False)
+        return x / torch.sqrt(sigma+1e-5) * self.weight
+
+
+class WithBias_LayerNorm(nn.Module):
+    def __init__(self, normalized_shape):
+        super(WithBias_LayerNorm, self).__init__()
+        if isinstance(normalized_shape, numbers.Integral):
+            normalized_shape = (normalized_shape,)
+        normalized_shape = torch.Size(normalized_shape)
+
+        assert len(normalized_shape) == 1
+
+        self.weight = nn.Parameter(torch.ones(normalized_shape))
+        self.bias = nn.Parameter(torch.zeros(normalized_shape))
+        self.normalized_shape = normalized_shape
+
+    def forward(self, x):
+        mu = x.mean(-1, keepdim=True)
+        sigma = x.var(-1, keepdim=True, unbiased=False)
+        return (x - mu) / torch.sqrt(sigma+1e-5) * self.weight + self.bias
+    
+def to_4d(x, h, w):
+    return rearrange(x, 'b (h w) c -> b c h w', h=h, w=w)    
+
+def to_3d(x):
+    return rearrange(x, 'b c h w -> b (h w) c')
+
+class LayerNorm(nn.Module):
+    def __init__(self, dim, LayerNorm_type):
+        super(LayerNorm, self).__init__()
+        if LayerNorm_type =='BiasFree':
+            self.body = BiasFree_LayerNorm(dim)
+        else:
+            self.body = WithBias_LayerNorm(dim)
+
+    def forward(self, x):
+        if len(x.shape)==4:
+            h, w = x.shape[-2:]
+            return to_4d(self.body(to_3d(x)), h, w)
+        else:
+            return self.body(x)
 
 class DFFN(nn.Module):
     def __init__(self, dim, ffn_expansion_factor, bias):
@@ -256,6 +312,7 @@ class Attention(nn.Module):
                                 h1=Hx // self.window_size,
                                 w1=Wx // self.window_size, h=self.window_size, w=self.window_size)
             out = out * self.cmlp(v)
+           
         return out[:, :, :H, :W]
 
     def get_attn_global(self, qkv):
@@ -332,40 +389,43 @@ class Attention_2in(nn.Module):
         self.coarse_mlp = True if 'coarse' in self.cs else False
         self.block_graph = True if 'graph' in self.cs else False
         self.global_attn = True if 'global' in self.cs else False
+        self.linear = nn.Conv2d(2*dim, dim, kernel_size=1, bias=True)
+        self.NN=0
         if not self.global_attn:
             if 'grid' in self.cs:
                 N = grid_size ** 2
                 self.k = grid_size
             else:
                 N = window_size ** 2
+                self.NN = N
                 self.k = window_size
 
         if self.block_mlp:
-            self.mlp = nn.Sequential(
-                nn.Linear(N, N, bias=True),
-                nn.GELU(),
-            )
+            # self.mlp = nn.Sequential(
+            #     nn.Linear(N, N, bias=True),
+            #     nn.GELU(),
+            # )
             self.mlp2 = nn.Sequential(
                 nn.Linear(N, N, bias=True),
                 nn.GELU(),
             )
-            self.mlp3 = nn.Sequential(
-                nn.Linear(N, N, bias=True),
-                nn.GELU(),
-            )
+            # self.mlp3 = nn.Sequential(
+            #     nn.Linear(N, N, bias=True),
+            #     nn.GELU(),
+            # )
         if self.channel_mlp:
-            self.cmlp = nn.Sequential(
-                nn.Conv2d(dim, dim, kernel_size=1, bias=True),
-                nn.GELU(),
-            )
+            # self.cmlp = nn.Sequential(
+            #     nn.Conv2d(dim, dim, kernel_size=1, bias=True),
+            #     nn.GELU(),
+            # )
             self.cmlp2 = nn.Sequential(
                 nn.Conv2d(dim, dim, kernel_size=1, bias=True),
                 nn.GELU(),
             )
-            self.cmlp3 = nn.Sequential(
-                nn.Conv2d(dim, dim, kernel_size=1, bias=True),
-                nn.GELU(),
-            )
+            # self.cmlp3 = nn.Sequential(
+            #     nn.Conv2d(dim, dim, kernel_size=1, bias=True),
+            #     nn.GELU(),
+            # )
         # elif self.block_graph:
         #     self.graph = Grapher(dim, window_size=self.k)
         self.qkv = nn.Conv2d(dim, dim * 3, kernel_size=1, bias=bias)
@@ -394,6 +454,7 @@ class Attention_2in(nn.Module):
         #     qkv, batch_list = self.winp(qkv)
         qkv = check_image_size(qkv, self.window_size)
         Hx, Wx = qkv.shape[-2:]
+        #print("self.window_size",self.window_size)
         if 'grid' in self.cs:
             qkv = rearrange(qkv, 'b (z head c) (h h1) (w w1) -> z (b h1 w1) head c (h w)', z=3, head=self.num_heads,
                             h=self.grid_size, w=self.grid_size)
@@ -408,7 +469,11 @@ class Attention_2in(nn.Module):
         # k = rearrange(k, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
         # v = rearrange(v, 'b (head c) h w -> b head c (h w)', head=self.num_heads)
         q, k, v = qkv[0], qkv[1], qkv[2]
-        q2, k2, v2 = qkv2[0], qkv2[1], qkv2[2]
+        q2, k2, v2 = qkv2[0], qkv2[1], qkv2[2] 
+        
+        v_fusion  = torch.cat((v, v2), dim=2).permute(0, 2, 1, 3) # [1024, 1, 64, 64]
+        #print("v_fusion.shape",v_fusion.shape)
+        v_fusion = self.linear(v_fusion).permute(0, 2, 1, 3) # [1024, 1, 32, 64]
 
         if self.qk_norm:
             q = torch.nn.functional.normalize(q, dim=self.norm_dim)
@@ -453,13 +518,14 @@ class Attention_2in(nn.Module):
 
         if self.block_mlp:
             if self.add:
-                out = out + self.mlp(v)
-                cross_out = cross_out + self.mlp2(v2)
-                cross_out2 = cross_out2 + self.mlp3(v)
+                #out = out + self.mlp(v)
+                cross_out = cross_out + self.mlp2(v_fusion)
+                #cross_out2 = cross_out2 + self.mlp3(v_fusion)
             else:
-                out = out * self.mlp(v)
-                cross_out = cross_out * self.mlp2(v2)
-                cross_out2 = cross_out2 * self.mlp3(v)
+                #out = out * self.mlp(v)
+                cross_out = cross_out * self.mlp2(v_fusion)
+                #cross_out2 = cross_out2 * self.mlp3(v_fusion)
+                #print("cross_out shpae",cross_out.shape)
 
         if 'grid' in self.cs:
             out = rearrange(out, '(b h1 w1) head c (h w) -> b (head c) (h h1) (w w1)', head=self.num_heads, h1=Hx//self.grid_size,
@@ -487,12 +553,16 @@ class Attention_2in(nn.Module):
                 v = rearrange(v, '(b h1 w1) head c (h w) -> b (head c) (h1 h) (w1 w)', head=self.num_heads,
                                 h1=Hx // self.window_size,
                                 w1=Wx // self.window_size, h=self.window_size, w=self.window_size)
-                v2 = rearrange(v2, '(b h1 w1) head c (h w) -> b (head c) (h1 h) (w1 w)', head=self.num_heads,
+                # v2 = rearrange(v2, '(b h1 w1) head c (h w) -> b (head c) (h1 h) (w1 w)', head=self.num_heads,
+                #                 h1=Hx // self.window_size,
+                #                 w1=Wx // self.window_size, h=self.window_size, w=self.window_size)
+                v_fusion = rearrange(v_fusion, '(b h1 w1) head c (h w) -> b (head c) (h1 h) (w1 w)', head=self.num_heads,
                                 h1=Hx // self.window_size,
-                                w1=Wx // self.window_size, h=self.window_size, w=self.window_size)
-            out = out * self.cmlp(v)
-            cross_out = cross_out * self.cmlp2(v2)
-            cross_out2 = cross_out2 * self.cmlp3(v)
+                                w1=Wx // self.window_size, h=self.window_size, w=self.window_size) #4 32 128 128
+
+            cross_out = cross_out * self.cmlp2(v_fusion) 
+            #cross_out2 = cross_out2 * self.cmlp3(v_fusion)
+           
         # return out[:, :, :H, :W]
         return cross_out[:, :, :H, :W], cross_out2[:, :, :H, :W]
 
@@ -669,10 +739,15 @@ class TransformerBlock(nn.Module):
             x_attn = self.attn(x_dct)
             x = self.idct(x_attn) + x
         else:
-            x_dct = self.dct(x)
+            # x_dct = self.dct(x)
+            # x_attn = self.attn(self.norm1(x_dct))
+            # x_dct = x_dct + x_attn
+            # x = self.idct(x_dct)
+
+            x_dct = x
             x_attn = self.attn(self.norm1(x_dct))
             x_dct = x_dct + x_attn
-            x = self.idct(x_dct)
+            x = x_dct
 
         x_norm2 = self.norm2(x)
         x = x + self.ffn(x_norm2)
@@ -818,6 +893,12 @@ class TransformerBlock_2in(nn.Module):
             x_attn = self.attn(self.norm1(x_dct), self.norm1(x_dct2))
             x_dct = x_dct + x_attn
             x = self.idct(x_dct)
+
+            # x_dct = x
+            # x_dct2 = x2
+            # x_attn = self.attn(self.norm1(x_dct), self.norm1(x_dct2))
+            # x_dct = x_dct + x_attn
+            # x = x_dct
 
         x_norm2 = self.norm2(x)
         x = x + self.ffn(x_norm2)
@@ -1026,7 +1107,8 @@ class OverlapPatchEmbed(nn.Module):
     def __init__(self, in_c=3, embed_dim=48, bias=False):
         super(OverlapPatchEmbed, self).__init__()
 
-        self.proj = nn.Conv2d(in_c, embed_dim, kernel_size=3, stride=1, padding=1, bias=bias)
+        #self.proj = nn.Conv2d(in_c, embed_dim, kernel_size=3, stride=1, padding=1, bias=bias)
+        self.proj = nn.Conv2d(in_c, embed_dim, kernel_size=1, stride=1, bias=bias)
 
     def forward(self, x):
         x = self.proj(x)
@@ -1745,13 +1827,46 @@ class VSSBlock(nn.Module):
     def forward(self, input, x_size):
         # x [B,HW,C]
         B, L, C = input.shape
+        #print("x_size input.shape",input.shape)
         input = input.view(B, *x_size, C).contiguous()  # [B,H,W,C]
         x = self.ln_1(input)
         x = input*self.skip_scale + self.drop_path(self.self_attention(x))
         x = x*self.skip_scale2 + self.conv_blk(self.ln_2(x).permute(0, 3, 1, 2).contiguous()).permute(0, 2, 3, 1).contiguous()
         x = x.view(B, -1, C).contiguous()
         return x
+    
+class MambaBlock(nn.Module):
+    def __init__(self, dim):
+        super(MambaBlock, self).__init__()
+        self.encoder = Mamba(dim,bimamba_type=None)
+        self.norm = LayerNorm(dim,'with_bias')
+        # self.PatchEmbe=PatchEmbed(patch_size=4, stride=4,in_chans=dim, embed_dim=dim*16)
+    def forward(self,ipt):
+        x,residual = ipt
+        residual = x+residual
+        x = self.norm(residual)
+        return (self.encoder(x),residual)    
+    
+class HinResBlock(nn.Module):
+    def __init__(self, in_size, out_size, relu_slope=0.2, use_HIN=True):
+        super(HinResBlock, self).__init__()
+        self.identity = nn.Conv2d(in_size, out_size, 1, 1, 0)
 
+        self.conv_1 = nn.Conv2d(in_size, out_size, kernel_size=3, padding=1, bias=True)
+        self.relu_1 = nn.LeakyReLU(relu_slope, inplace=False)
+        self.conv_2 = nn.Conv2d(out_size, out_size, kernel_size=3, padding=1, bias=True)
+        self.relu_2 = nn.LeakyReLU(relu_slope, inplace=False)
+        if use_HIN:
+            self.norm = nn.InstanceNorm2d(out_size // 2, affine=True)
+        self.use_HIN = use_HIN
+
+    def forward(self, x):
+        resi = self.relu_1(self.conv_1(x))
+        out_1, out_2 = torch.chunk(resi, 2, dim=1)
+        resi = torch.cat([self.norm(out_1), out_2], dim=1)
+        resi = self.relu_2(self.conv_2(resi))
+        return x+resi
+    
 class Pan_LoFN(nn.Module):
     def __init__(self,
                  inp_channels=3,
@@ -1776,7 +1891,7 @@ class Pan_LoFN(nn.Module):
                  LayerNorm_type='WithBias',  ## Other option 'BiasFree'
                  dual_pixel_task=False, ## True for dual-pixel defocus deblurring only. Also set inp_channels=6
                  up_method='upshuffle',
-                 cs_e=['channel_mlp', 'channel_mlp'],
+                 cs_e=['channel_mlp', 'channel_mlp'], #channel_mlp mlp clp
                  cs_m=['channel_mlp', 'channel_mlp'],
                  cs_d=['channel_mlp', 'channel_mlp'],
                  norm_type_=[['LayerNorm', 'LayerNorm'], ['LayerNorm', 'LayerNorm']],
@@ -1805,8 +1920,9 @@ class Pan_LoFN(nn.Module):
         print(window_size_enc, grid_size_enc, train_size)
 
         self.return_feat = return_feat
-        self.patch_embed = OverlapPatchEmbed(4, dim)
-        self.patch_embed2 = OverlapPatchEmbed(1, dim)# for PAN 
+        self.patch_embed = OverlapPatchEmbed(dim, dim)
+       
+        self.patch_embed2 = OverlapPatchEmbed(dim, dim)# for PAN 
 
         base_d_state = 4
         self.mlp_ratio = mlp_ratio
@@ -1873,7 +1989,10 @@ class Pan_LoFN(nn.Module):
         # for j in range(len(enc_blk_nums)):
             # self.dcts.append(DCT2x())
             # self.idcts.append(IDCT2x())
-
+        # self.pan_feature_extraction = nn.Sequential(*[MambaBlock(dim) for i in range(8)])
+        # self.ms_feature_extraction = nn.Sequential(*[MambaBlock(dim) for i in range(8)])
+        self.pan_encoder = nn.Sequential(nn.Conv2d(1,chan,3,1,1),HinResBlock(chan,chan),HinResBlock(chan,chan),HinResBlock(chan,chan))
+        self.ms_encoder = nn.Sequential(nn.Conv2d(4,chan,3,1,1),HinResBlock(chan,chan),HinResBlock(chan,chan),HinResBlock(chan,chan))
         self.encoders_first = TransformerBlock_2in(dim=chan, num_heads=heads_enc[0], ffn_expansion_factor=ffn_expansion_factor,
                                     bias=bias, LayerNorm_type=LayerNorm_type,
                                     window_size=window_size_enc[0], window_size_dct=window_size_dct_enc[0],
@@ -1943,6 +2062,130 @@ class Pan_LoFN(nn.Module):
         self.inp_channels = inp_channels
         self.out_channels = out_channels
         self.dim = dim
+        self.compress = nn.Conv2d(in_channels=2*dim, out_channels=dim, kernel_size=1, stride=1, padding=0)
+        #self.shallow_fusion1 = nn.Conv2d(dim*2,dim, kernel_size=1, stride=1, padding=0)
+        #self.shallow_fusion2 = nn.Conv2d(dim*2,dim, kernel_size=1, stride=1, padding=0)
+    def forward(self, inp_img, inp_img2, file_name=None):
+
+            """
+            inp_img: MS
+            inp_img2: Pan
+            """
+            # print(inp_img.shape)
+            # inp_img = kornia.geometry.rescale(inp_img, (2, 2))
+            #inp_img = F.interpolate(inp_img,scale_factor=4)
+            B, C, H, W = inp_img.shape
+            #print("MS_img shape=",inp_img.shape)
+            #print("Pan_img shape=",inp_img2.shape)
+            # x_attn, batch_list = window_partitionx(x, self.window_size_dct)
+            # x_attn = self.attn(x_attn)
+            # x_attn = window_reversex(x_attn, self.window_size_dct, h, w, batch_list)
+            # x = x + x_attn
+            
+            if self.train_size and not self.grid:
+                inp_img_, batch_list = self.winp(inp_img)
+                inp_img_2_, batch_list_2 = self.winp(inp_img2)
+            elif self.train_size and self.grid:
+                inp_img_ = self.grids(inp_img)
+                inp_img_2_ = self.grids(inp_img2)
+            else:  # self.train_size and not self.grid:
+                inp_img_ = self.check_image_size(inp_img)
+                inp_img_2_ = self.check_image_size(inp_img2)
+            # else:
+            #     inp_img_ = inp_img
+           
+            ms_f = self.ms_encoder(inp_img_)#([4, 32, 128, 128])
+            pan_f = self.pan_encoder(inp_img_2_)
+            
+            h, w = inp_img_.shape[-2:]
+            ms_f = self.patch_embed(ms_f)
+            #print("patch_embed(inp_img_2_) shape=",inp_img_2_.shape)
+            pan_f = self.patch_embed2(pan_f)
+            
+            out_enc_level1 = ms_f
+            out_enc_level1_2 = pan_f
+
+            for layer in self.encoder_level1:
+                out_enc_level1 = layer(out_enc_level1, [H, W])
+            
+            for layer in self.encoder_level1_2:
+                out_enc_level1_2 = layer(out_enc_level1_2, [H, W])
+
+            # residual_ms_f = 0
+            # residual_pan_f = 0 
+            # ms_f,residual_ms_f = self.ms_feature_extraction([ms_f,residual_ms_f]) #mamba feature_extraction ([4, 16384, 32])
+            
+            # pan_f,residual_pan_f = self.pan_feature_extraction([pan_f,residual_pan_f])
+            
+            # encs = [] 2 * 50176 * 32
+            ms_f = rearrange(ms_f, "b (h w) c -> b c h w", h=H, w=W).contiguous()
+            pan_f = rearrange(pan_f, "b (h w) c -> b c h w", h=H, w=W).contiguous()
+
+            #fusion  = torch.cat((ms_f, pan_f), dim=1) # [1024, 1, 64, 64]
+           
+            #ms_f = self.compress(fusion)
+           
+            #fusion = self.linear(fusion).permute(0, 2, 1, 3)
+            # ms_f = self.shallow_fusion1(torch.concat([ms_f,pan_f],dim=1))+ms_f
+            # pan_f = self.shallow_fusion2(torch.concat([pan_f,ms_f],dim=1))+pan_f
+
+            ms_f = self.encoders_first(ms_f, pan_f)
+            feature_clofn = ms_f
+            for encoder in self.encoders:
+                # x = dctx(x)
+                ms_f = encoder(ms_f)
+                # x = idctx(x)
+                # encs.append(x)
+            # x = self.dct_mid(x)
+            # x = self.middle_blks(x)
+            # x = self.idct_mid(x)
+            
+            # outputs_tmp =
+
+                # x = idctx(x)
+            if file_name is not None:
+                self.save_feauure(ms_f, file_name)
+            # print(inp_img_.shape, x.shape)
+            #### For Dual-Pixel Defocus Deblurring Task ####
+            # if self.dual_pixel_task:
+            #     x = x + self.skip_conv(inp_enc_level1)
+            #     if not self.return_feat:
+            #         x = self.return_output(x, inp_img_, False)
+            ###########################
+            else:
+                if not self.return_feat:
+                    ms_f = self.return_output(ms_f, inp_img_, False)
+            if self.train_size and not self.grid:
+                ms_fx = self.winr(ms_f, h, w, batch_list)
+            elif self.train_size and self.grid:
+                ms_f = self.grids_inverse(ms_f)
+            if self.out_method == 'fourier_select': 
+                return ms_f[:, :, :H, :W].contiguous()
+            else:
+                ms_f = ms_f[:, :, :H, :W].contiguous() + inp_img
+
+                return ms_f
+        # def save_feauure(self, x_feature, file_name):
+        #     # x_feature = kornia.enhance.normalize_min_max(x_feature, 0., 1.)
+        #     x_feature_mean = torch.mean(x_feature, dim=1)
+        #     x_feature_mean = kornia.enhance.normalize_min_max(x_feature_mean, 0., 1.)
+
+        #     x_feature_mean = kornia.tensor_to_image(x_feature_mean)
+
+        #     sns_plot = plt.figure()
+        #     sns.heatmap(x_feature_mean, cmap='RdBu_r', linewidths=0.0, vmin=0, vmax=1,
+        #                 xticklabels=False, yticklabels=False, cbar=True, square=True)  # Reds_r .invert_yaxis()
+        #     # out_way = os.path.join(out_root, 'attn_matrix_cosine_tar-center_DCT_LN_local' + '.png')
+        #     out_way = os.path.join(file_name)
+        #     sns_plot.savefig(out_way, dpi=700)
+        #     plt.close()
+    def check_image_size(self, x):
+        _, _, h, w = x.size()
+        mod_pad_h = (self.padder_size - h % self.padder_size) % self.padder_size
+        mod_pad_w = (self.padder_size - w % self.padder_size) % self.padder_size
+        x = F.pad(x, (0, mod_pad_w, 0, mod_pad_h), 'reflect')
+        return x
+
     def grids(self, x):
         b, c, h, w = x.shape
         self.original_size = (b, c, h, w)
@@ -2099,107 +2342,7 @@ class Pan_LoFN(nn.Module):
                 x = x + inp_img_
         return x
 
-    def forward(self, inp_img, inp_img2, file_name=None):
-
-        """
-        inp_img: MS
-        inp_img2: Pan
-        """
-        # print(inp_img.shape)
-        # inp_img = kornia.geometry.rescale(inp_img, (2, 2))
-        B, C, H, W = inp_img.shape
-        # print("MS_img shape=",inp_img.shape)
-        # print("Pan_img shape=",inp_img2.shape)
-        # x_attn, batch_list = window_partitionx(x, self.window_size_dct)
-        # x_attn = self.attn(x_attn)
-        # x_attn = window_reversex(x_attn, self.window_size_dct, h, w, batch_list)
-        # x = x + x_attn
-        if self.train_size and not self.grid:
-            inp_img_, batch_list = self.winp(inp_img)
-            inp_img_2_, batch_list_2 = self.winp(inp_img2)
-        elif self.train_size and self.grid:
-            inp_img_ = self.grids(inp_img)
-            inp_img_2_ = self.grids(inp_img2)
-        else:  # self.train_size and not self.grid:
-            inp_img_ = self.check_image_size(inp_img)
-            inp_img_2_ = self.check_image_size(inp_img2)
-        # else:
-        #     inp_img_ = inp_img
-        h, w = inp_img_.shape[-2:]
-        #print("patch_embed(inp_img_) shape=",inp_img_.shape)
-        inp_enc_level1 = self.patch_embed(inp_img_)
-        #print("patch_embed(inp_img_2_) shape=",inp_img_2_.shape)
-        inp_enc_level1_2 = self.patch_embed2(inp_img_2_)
-
-        out_enc_level1 = inp_enc_level1
-        out_enc_level1_2 = inp_enc_level1_2
-
-        for layer in self.encoder_level1:
-            out_enc_level1 = layer(out_enc_level1, [H, W])
-        
-        for layer in self.encoder_level1_2:
-            out_enc_level1_2 = layer(out_enc_level1_2, [H, W])
-        
-        # encs = [] 2 * 50176 * 32
-        out_enc_level1 = rearrange(out_enc_level1, "b (h w) c -> b c h w", h=H, w=W).contiguous()
-        out_enc_level1_2 = rearrange(out_enc_level1_2, "b (h w) c -> b c h w", h=H, w=W).contiguous()
-
-        x = self.encoders_first(out_enc_level1, out_enc_level1_2)
-
-        for encoder in self.encoders:
-            # x = dctx(x)
-            x = encoder(x)
-            # x = idctx(x)
-            # encs.append(x)
-        # x = self.dct_mid(x)
-        # x = self.middle_blks(x)
-        # x = self.idct_mid(x)
-
-        # outputs_tmp =
-
-            # x = idctx(x)
-        if file_name is not None:
-            self.save_feauure(x, file_name)
-        # print(inp_img_.shape, x.shape)
-        #### For Dual-Pixel Defocus Deblurring Task ####
-        if self.dual_pixel_task:
-            x = x + self.skip_conv(inp_enc_level1)
-            if not self.return_feat:
-                x = self.return_output(x, inp_img_, False)
-        ###########################
-        else:
-            if not self.return_feat:
-                x = self.return_output(x, inp_img_, False)
-        if self.train_size and not self.grid:
-            x = self.winr(x, h, w, batch_list)
-        elif self.train_size and self.grid:
-            x = self.grids_inverse(x)
-        if self.out_method == 'fourier_select':
-            return x[:, :, :H, :W].contiguous()
-        else:
-            x = x[:, :, :H, :W].contiguous() + inp_img
-
-            return x
-    # def save_feauure(self, x_feature, file_name):
-    #     # x_feature = kornia.enhance.normalize_min_max(x_feature, 0., 1.)
-    #     x_feature_mean = torch.mean(x_feature, dim=1)
-    #     x_feature_mean = kornia.enhance.normalize_min_max(x_feature_mean, 0., 1.)
-
-    #     x_feature_mean = kornia.tensor_to_image(x_feature_mean)
-
-    #     sns_plot = plt.figure()
-    #     sns.heatmap(x_feature_mean, cmap='RdBu_r', linewidths=0.0, vmin=0, vmax=1,
-    #                 xticklabels=False, yticklabels=False, cbar=True, square=True)  # Reds_r .invert_yaxis()
-    #     # out_way = os.path.join(out_root, 'attn_matrix_cosine_tar-center_DCT_LN_local' + '.png')
-    #     out_way = os.path.join(file_name)
-    #     sns_plot.savefig(out_way, dpi=700)
-    #     plt.close()
-    def check_image_size(self, x):
-        _, _, h, w = x.size()
-        mod_pad_h = (self.padder_size - h % self.padder_size) % self.padder_size
-        mod_pad_w = (self.padder_size - w % self.padder_size) % self.padder_size
-        x = F.pad(x, (0, mod_pad_w, 0, mod_pad_h), 'reflect')
-        return x
+    
     
 
 

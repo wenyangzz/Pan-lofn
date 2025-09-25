@@ -115,6 +115,7 @@ class Testsolver(BaseSolver):
 
                 t0 = time.time()
                 with torch.no_grad():
+                    #prediction = self.model(bms_image, pan_image)
                     prediction = self.model(bms_image, pan_image)
                 t1 = time.time()
 

@@ -51,10 +51,10 @@ def cal(ref, noref):
 # path_ms = "/home/z/DataStorage/YangGang_dataset/PAN_sharpen_dataset/GF2_data/test128/ms"
 # path_pan = "/home/z/DataStorage/YangGang_dataset/PAN_sharpen_dataset/GF2_data/test128/pan"
 # #path_predict = "/ghome/fuxy/DPFN-master-GF2/results/pnn_GF2/test"
-# path_predict = "/home/yanggang/code/PAN_unfloding/results/gppnn_GF2/test_4stage/11-09-00-20"
+# path_predict = "/home/yanggang/code/PAN_unfloding/results/gppnn_GF2/test_4stage/11-09-00-20" WV2 
 path_ms = "/root/yaogan/WV2_data/test128/ms"
 path_pan = "/root/yaogan/WV2_data/test128/pan"
-path_predict = "/root/Project/Pan-LoFN/pan-sharpening/result/pan_lofn/test_8stage/07-24-12-13"
+path_predict = "/root/Project/Pan-loFN/pan-sharpening/result/pan_lofn/test_8stage/09-13-16-34"
 #print("The path of predict:", path_predict)
 
 list_name = []
